@@ -118,6 +118,7 @@ from graphify.extractors.resolution import (  # noqa: E402,F401
     _resolve_js_module_path,
     _resolve_lua_import_target,
     _resolve_python_module_path,
+    _resolve_sveltekit_alias,
     _resolve_tsconfig_alias,
     _resolve_workspace_import,
     _source_key,
@@ -1174,10 +1175,19 @@ def extract_svelte(path: Path) -> dict:
     {#await import('./X.svelte')} lives in the markup layer and is invisible
     to the JS parser, so a regex pass covers those dynamic imports.
     """
-    result = _extract_generic(path, _JS_CONFIG)
+    try:
+        src = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {"nodes": [], "edges": []}
+    # Parse ONLY the <script> block: mask template/style (keeping newlines for line numbers) so the
+    # TS grammar sees clean script. The old whole-file JS parse hit a top-level ERROR node on the HTML
+    # markup and recovered symbols only by accident (~63% of .svelte files yielded ZERO symbols).
+    # Svelte's <script> / <script context="module"> structure matches Vue's SFC for masking.
+    masked, lang = _vue_mask_non_script(src)
+    config = _TSX_CONFIG if lang == "tsx" else (_JS_CONFIG if lang in ("js", "jsx") else _TS_CONFIG)
+    result = _extract_generic(path, config, source_override=masked.encode("utf-8"))
     try:
         import re as _re
-        src = path.read_text(encoding="utf-8", errors="replace")
         existing_ids = {n["id"] for n in result.get("nodes", [])}
         # Source file node ID must match the one _extract_generic creates:
         # _make_id(str(path)) - single arg, no stem prefix. Otherwise the source
@@ -1201,7 +1211,7 @@ def extract_svelte(path: Path) -> dict:
                 # Check tsconfig.json path aliases (e.g. "$lib/" -> "src/lib/", "@/" -> "src/")
                 # before treating as external. Mirrors _import_js logic so SvelteKit alias
                 # imports resolve to the same file node IDs the extractor creates (#701).
-                resolved_alias = _resolve_tsconfig_alias(raw, aliases)
+                resolved_alias = _resolve_sveltekit_alias(raw, path.parent) or _resolve_tsconfig_alias(raw, aliases)
                 if resolved_alias is not None:
                     resolved_alias = _resolve_js_module_path(resolved_alias)
                     node_id = _make_id(str(resolved_alias))
@@ -1259,7 +1269,7 @@ def extract_svelte(path: Path) -> dict:
                     node_id = _make_id(str(resolved))
                     stub_source_file = str(resolved)
                 else:
-                    resolved_alias = _resolve_tsconfig_alias(raw, aliases)
+                    resolved_alias = _resolve_sveltekit_alias(raw, path.parent) or _resolve_tsconfig_alias(raw, aliases)
                     if resolved_alias is not None:
                         node_id = _make_id(str(resolved_alias))
                         stub_source_file = str(resolved_alias)
@@ -1324,7 +1334,7 @@ def extract_astro(path: Path) -> dict:
                 node_id = _make_id(str(resolved))
                 stub_source_file = str(resolved)
             else:
-                resolved_alias = _resolve_tsconfig_alias(raw, aliases)
+                resolved_alias = _resolve_sveltekit_alias(raw, path.parent) or _resolve_tsconfig_alias(raw, aliases)
                 if resolved_alias is not None:
                     resolved_alias = _resolve_js_module_path(resolved_alias)
                     node_id = _make_id(str(resolved_alias))
@@ -1385,7 +1395,7 @@ def extract_astro(path: Path) -> dict:
                     node_id = _make_id(str(resolved))
                     stub_source_file = str(resolved)
                 else:
-                    resolved_alias = _resolve_tsconfig_alias(raw, aliases)
+                    resolved_alias = _resolve_sveltekit_alias(raw, path.parent) or _resolve_tsconfig_alias(raw, aliases)
                     if resolved_alias is not None:
                         node_id = _make_id(str(resolved_alias))
                         stub_source_file = str(resolved_alias)
@@ -1462,7 +1472,7 @@ def extract_vue(path: Path) -> dict:
                 node_id = _make_id(str(resolved))
                 stub_source_file = str(resolved)
             else:
-                resolved_alias = _resolve_tsconfig_alias(raw, aliases)
+                resolved_alias = _resolve_sveltekit_alias(raw, path.parent) or _resolve_tsconfig_alias(raw, aliases)
                 if resolved_alias is not None:
                     resolved_alias = _resolve_js_module_path(resolved_alias)
                     node_id = _make_id(str(resolved_alias))

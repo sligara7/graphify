@@ -426,13 +426,34 @@ def _resolve_workspace_import(raw: str, start_dir: Path) -> Path | None:
                 return resolved
     return None
 
+def _resolve_sveltekit_alias(raw: str, start_dir: Path) -> Path | None:
+    """SvelteKit's built-in ``$lib`` alias -> the project's ``src/lib``.
+
+    ``$lib``/``$lib/x`` is a SvelteKit convention that maps to ``<project>/src/lib`` independent of
+    tsconfig (the paths live in the generated ``.svelte-kit/tsconfig.json``, usually excluded from
+    indexing — which is why alias imports stranded on phantom stubs). We find the nearest ancestor that
+    has a ``src/lib`` dir. ``$app``/``$env``/``$service-worker`` are framework internals with no local
+    file, so they're left unresolved (external).
+    """
+    if raw != "$lib" and not raw.startswith("$lib/"):
+        return None
+    sub = "" if raw == "$lib" else raw[len("$lib/"):]
+    # Keep start_dir's form (relative/absolute) so the resolved path matches the pipeline's node-id
+    # convention — the relative-import path (`_resolve_js_import_path(start_dir / raw)`) doesn't
+    # resolve() either.
+    for parent in [start_dir, *start_dir.parents]:
+        libdir = parent / "src" / "lib"
+        if libdir.is_dir():
+            return (libdir / sub) if sub else libdir
+    return None
+
 def _resolve_js_module_path(raw: str | Path, start_dir: Path | None = None) -> Path | None:
     """Resolve a JS/TS module path or specifier to a local source file.
 
     With a Path argument this preserves the path-based helper API used by
     import-extension tests. With a string plus start_dir it resolves JS/TS
-    module specifiers including relative paths, tsconfig aliases, and workspace
-    packages.
+    module specifiers including relative paths, SvelteKit ``$lib``, tsconfig
+    aliases, and workspace packages.
     """
     if isinstance(raw, Path):
         return _resolve_js_import_path(raw)
@@ -445,6 +466,13 @@ def _resolve_js_module_path(raw: str | Path, start_dir: Path | None = None) -> P
     hit = _resolve_tsconfig_alias(raw, aliases)
     if hit is not None:
         return _resolve_js_import_path(hit)
+
+    # SvelteKit built-in `$lib` as a FALLBACK — an explicit tsconfig alias (above) wins; this only
+    # fires when the project's tsconfig doesn't define `$lib` (its paths live in the excluded
+    # `.svelte-kit/tsconfig.json`), which is the common case.
+    sk = _resolve_sveltekit_alias(raw, start_dir)
+    if sk is not None:
+        return _resolve_js_import_path(sk)
 
     return _resolve_workspace_import(raw, start_dir)
 
