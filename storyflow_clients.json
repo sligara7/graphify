@@ -1,0 +1,16 @@
+[
+  {"client_class": "DAGClient", "client_rel": "services/generation_plus/src/clients/dag_client.py", "from_service": "generation_plus", "to_service": "dynograph"},
+  {"client_class": "DAGMetaphysicalClient", "client_rel": "services/generation_plus/src/clients/dag_metaphysical_client.py", "from_service": "generation_plus", "to_service": "dynograph"},
+  {"client_class": "DAGStoryClient", "client_rel": "services/generation_plus/src/clients/dag_story_client.py", "from_service": "generation_plus", "to_service": "dynograph"},
+  {"client_class": "DAGCreatureClient", "client_rel": "services/generation_plus/src/clients/dag_creature_client.py", "from_service": "generation_plus", "to_service": "dynograph"},
+  {"client_class": "DAGDriftClient", "client_rel": "services/generation_plus/src/clients/dag_drift_client.py", "from_service": "generation_plus", "to_service": "dynograph"},
+  {"client_class": "DAGCampaignLinksClient", "client_rel": "services/generation_plus/src/clients/dag_campaign_links_client.py", "from_service": "generation_plus", "to_service": "dynograph"},
+  {"client_class": "DAGCliffNotesClient", "client_rel": "services/generation_plus/src/clients/dag_cliff_notes_client.py", "from_service": "generation_plus", "to_service": "dynograph"},
+  {"client_class": "DAGContextClient", "client_rel": "services/generation_plus/src/clients/dag_context_client.py", "from_service": "generation_plus", "to_service": "dynograph"},
+  {"client_class": "DAGGraphIntelligenceClient", "client_rel": "services/generation_plus/src/clients/dag_graph_intelligence_client.py", "from_service": "generation_plus", "to_service": "dynograph"},
+  {"client_class": "DynoGraphClient", "client_rel": "services/media_service/src/clients/dynograph.py", "from_service": "media_service", "to_service": "dynograph"},
+  {"client_class": "DAGClient", "client_rel": "services/discord_bot/src/clients/dag_client.py", "from_service": "discord_bot", "to_service": "dynograph", "request_helpers": ["_request"]},
+  {"client_class": "GenerationClient", "client_rel": "services/discord_bot/src/clients/generation_client.py", "from_service": "discord_bot", "to_service": "generation_plus", "request_helpers": ["_request"]},
+  {"client_class": "SessionClient", "client_rel": "services/discord_bot/src/clients/session_client.py", "from_service": "discord_bot", "to_service": "session_live", "request_helpers": ["_request"]},
+  {"client_class": "AuthClient", "client_rel": "services/discord_bot/src/clients/auth_client.py", "from_service": "discord_bot", "to_service": "auth_service", "request_helpers": ["_request"]}
+]
