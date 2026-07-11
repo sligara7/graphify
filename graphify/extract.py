@@ -2868,6 +2868,78 @@ register_language_resolver(
 register_language_resolver(
     LanguageResolver("java_member_calls", frozenset({".java"}), _resolve_java_member_calls)
 )
+
+
+def _resolve_rust_scoped_calls(
+    per_file: list[dict],
+    all_nodes: list[dict],
+    all_edges: list[dict],
+) -> None:
+    """Resolve Rust module-qualified calls (``rate_limit::check_rate_limit()``,
+    ``crate::config::rate_limit_for_prefix()``) to the target function node, SCOPED to the module's
+    file (F6.1). The segment before ``::fn`` names a module → a file (``rate_limit`` ->
+    ``rate_limit.rs`` / ``rate_limit/mod.rs``); we bind ``fn`` only when exactly one function of that
+    name lives in that module's file. This is what the orchestrator idiom (``main.rs`` wiring the
+    middleware) needs, and it avoids the bare last-segment false matches #908 rightly excluded
+    (``std::...::new`` has no crate file, so it never binds).
+    """
+    def _key(s: str) -> str:
+        return re.sub(r"[^a-zA-Z0-9]+", "", str(s)).lower()
+
+    def _module_of(src_file: str) -> str | None:
+        p = str(src_file)
+        if not p.endswith(".rs"):
+            return None
+        parts = p.split("/")
+        base = parts[-1][:-3]
+        if base == "mod":  # `foo/mod.rs` -> module `foo`
+            return parts[-2] if len(parts) >= 2 else None
+        return base
+
+    # (fn_key, module) -> [function node id]. Rust free fns are labelled `foo()`; methods `.foo()`.
+    fn_index: dict[tuple[str, str], list[str]] = {}
+    for n in all_nodes:
+        sf = n.get("source_file") or ""
+        lbl = n.get("label") or ""
+        if sf.endswith(".rs") and lbl.endswith("()"):
+            fn = lbl[:-2].lstrip(".")
+            mod = _module_of(sf)
+            if fn and mod:
+                fn_index.setdefault((_key(fn), mod), []).append(n["id"])
+
+    existing = {(e.get("source"), e.get("target")) for e in all_edges}
+    for result in per_file:
+        for rc in result.get("raw_calls", []):
+            if rc.get("lang") != "rust_scoped":
+                continue
+            module = rc.get("rust_module")
+            callee = rc.get("callee")
+            caller = rc.get("caller_nid")
+            if not module or not callee or not caller:
+                continue
+            cands = fn_index.get((_key(callee), module), [])
+            if len(cands) != 1:  # not in the module's file, or ambiguous -> skip (no guess)
+                continue
+            tgt = cands[0]
+            if tgt == caller or (caller, tgt) in existing:
+                continue
+            existing.add((caller, tgt))
+            all_edges.append({
+                "source": caller,
+                "target": tgt,
+                "relation": "calls",
+                "context": "call",
+                "confidence": "INFERRED",
+                "confidence_score": 0.9,
+                "source_file": rc.get("source_file", ""),
+                "source_location": rc.get("source_location"),
+                "weight": 1.0,
+            })
+
+
+register_language_resolver(
+    LanguageResolver("rust_scoped_calls", frozenset({".rs"}), _resolve_rust_scoped_calls)
+)
 # Pascal/Delphi cross-file inherited-method-call resolution: a call from a
 # manual descendant class to a method it inherits from an ancestor declared
 # in a DIFFERENT file (the common generated-base/manual-descendant split,
