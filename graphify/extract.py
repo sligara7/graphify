@@ -2190,10 +2190,20 @@ def _resolve_python_member_calls(
     # Per-file receiver type table (self.field/param/local -> Type) from the extractor,
     # for typing an instance receiver (`self._dag`, `client`) to its class.
     type_table_by_file: dict[str, dict[str, str]] = {}
+    # Factory typing (cross-file): `x = get_dag_client()` -> DAGClient, where the factory's return
+    # type is declared elsewhere. factory_returns is global (a factory is defined once); factory_calls
+    # is per-file (which local/self.field was assigned from which factory).
+    factory_returns: dict[str, str] = {}
+    factory_calls_by_file: dict[str, dict[str, str]] = {}
     for result in per_file:
         tt = result.get("python_type_table")
         if tt and tt.get("path"):
             type_table_by_file[tt["path"]] = tt.get("table", {})
+        for fname, ftype in (result.get("python_factory_returns") or {}).items():
+            factory_returns.setdefault(fname, ftype)
+        fc = result.get("python_factory_calls")
+        if fc and fc.get("path"):
+            factory_calls_by_file[fc["path"]] = fc.get("calls", {})
 
     all_raw_calls: list[dict] = []
     for result in per_file:
@@ -2217,7 +2227,12 @@ def _resolve_python_member_calls(
             # Instance / `self.field` receiver (`self._dag.method()`, `client.method()`)
             # -> type the receiver via the file's table, then resolve to that class's
             # method -> INFERRED. An untypable receiver is dropped (no guess).
-            type_name = type_table_by_file.get(rc.get("source_file", ""), {}).get(receiver)
+            src_file = rc.get("source_file", "")
+            type_name = type_table_by_file.get(src_file, {}).get(receiver)
+            if not type_name:
+                # `x = get_dag_client()` -> DAGClient via the factory's return annotation.
+                fname = factory_calls_by_file.get(src_file, {}).get(receiver)
+                type_name = factory_returns.get(fname) if fname else None
             if not type_name:
                 continue
             class_nids = class_def_nids.get(_key(type_name), [])
