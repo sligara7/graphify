@@ -79,6 +79,8 @@ OpenAPI contracts and synthesize `service → service` edges (client method → 
 **Payoff:** gives api-boss the cross-service topology that currently lives only in CLAUDE.md by hand —
 makes our graphify strictly better than any tool *for this codebase*. Likely too StoryFlow-specific to
 upstream; keep it behind a plugin/flag.
+**Design:** full plan in `STORYFLOW_CROSS_SERVICE_DESIGN.md` (contract-anchored join; additive
+`--cross-service` pass; Phase 1 = `DAGClient → dynograph`).
 
 ### 5. Svelte support  ·  upstream-able  ·  large  ·  UNBLOCKS the sb-boss FE lens
 **Problem:** no Svelte grammar. `.svelte` files are fed to the JS grammar → ERROR node; symbols survive
