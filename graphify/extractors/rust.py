@@ -353,6 +353,7 @@ def extract_rust(path: Path) -> dict:
             callee_name: str | None = None
             is_member_call: bool = False
             is_scoped_call: bool = False
+            scoped_module: str | None = None
             if func_node:
                 if func_node.type == "identifier":
                     callee_name = _read_text(func_node, source)
@@ -362,13 +363,20 @@ def extract_rust(path: Path) -> dict:
                     if field:
                         callee_name = _read_text(field, source)
                 elif func_node.type == "scoped_identifier":
-                    # Type::method() — still allow in-file EXTRACTED match, but
-                    # skip cross-file resolution: bare last-segment lookup ignores
-                    # crate boundaries and produces spurious INFERRED edges (#908).
+                    # `module::fn()` / `crate::module::fn()`. In-file EXTRACTED match still applies;
+                    # for cross-file we keep the MODULE segment (the one before `::fn`) so resolution
+                    # is scoped to that module's file — not a bare last-segment match, which is what
+                    # #908 rightly avoided (`std::...::new`). Non-crate paths won't match a file.
                     is_scoped_call = True
                     name = func_node.child_by_field_name("name")
                     if name:
                         callee_name = _read_text(name, source)
+                    path = func_node.child_by_field_name("path")
+                    if path is not None:
+                        seg = (path.child_by_field_name("name")
+                               if path.type == "scoped_identifier" else path)
+                        if seg is not None:
+                            scoped_module = _read_text(seg, source)
             if callee_name and callee_name not in _LANGUAGE_BUILTIN_GLOBALS:
                 tgt_nid = label_to_nid.get(callee_name)
                 if tgt_nid and tgt_nid != caller_nid:
@@ -386,14 +394,21 @@ def extract_rust(path: Path) -> dict:
                             "source_location": f"L{line}",
                             "weight": 1.0,
                         })
-                elif not is_scoped_call and callee_name.lower() not in _RUST_TRAIT_METHOD_BLOCKLIST:
-                    raw_calls.append({
+                elif callee_name.lower() not in _RUST_TRAIT_METHOD_BLOCKLIST:
+                    entry = {
                         "caller_nid": caller_nid,
                         "callee": callee_name,
                         "is_member_call": is_member_call,
                         "source_file": str_path,
                         "source_location": f"L{node.start_point[0] + 1}",
-                    })
+                    }
+                    if not is_scoped_call:
+                        raw_calls.append(entry)
+                    elif scoped_module:
+                        # module-qualified call -> resolved cross-file, scoped to the module (F6.1).
+                        entry["rust_module"] = scoped_module
+                        entry["lang"] = "rust_scoped"
+                        raw_calls.append(entry)
         for child in node.children:
             walk_calls(child, caller_nid)
 
