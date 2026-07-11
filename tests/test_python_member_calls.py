@@ -208,6 +208,28 @@ def test_factory_assigned_to_self_field_resolves(tmp_path):
     assert (run, dag_m) in calls, "self._dag = factory() types the field from the factory return"
 
 
+def test_mixin_field_typed_via_subclass(tmp_path):
+    # A mixin method uses `self._dag`; the concrete subclass that composes it sets the field's type.
+    calls, r = _calls(tmp_path, {
+        "svc.py": _SVC,
+        "mixin.py": (
+            "class RunMixin:\n"
+            "    def run(self):\n"
+            "        return self._dag.integrate_fragment()\n"
+        ),
+        "host.py": (
+            "from svc import DAGClient\n"
+            "from mixin import RunMixin\n"
+            "class Host(RunMixin):\n"
+            "    def __init__(self, dag: DAGClient):\n"
+            "        self._dag = dag\n"
+        ),
+    })
+    run = _find(r, ".run()", "runmixin")
+    dag_m = _find(r, ".integrate_fragment()", "dagclient")
+    assert (run, dag_m) in calls, "mixin self._dag typed via the composing subclass's field"
+
+
 def test_untypable_receiver_produces_no_edge(tmp_path):
     # `thing` has no type binding -> no guess, no edge (precision over recall).
     calls, r = _calls(tmp_path, {
