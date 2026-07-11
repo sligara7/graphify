@@ -94,6 +94,17 @@ usage as nodes/edges; (b) resolve `$lib`/`$app` aliases in the extraction pipeli
 standalone resolver already maps `$lib/... → file`, but the pipeline doesn't apply it).
 **Both are load-bearing** before graphify can be a trustworthy frontend lens.
 
+**5.x — TS object-literal method properties aren't indexed (logged 2026-07-11):** methods defined as
+properties of an exported object literal (`export const api = { doThing: (…) => … }` — the dominant
+API-layer idiom in the target codebase) are extracted neither as callable nodes nor as call-sites, so
+`affected`/`explain` return "No unique node match" for exactly the "who calls this API method" query a
+repoint lane needs — on plain `.ts` that parses fine. Fix: extractor emits object-literal properties
+(incl. arrow-function values) as function nodes scoped to their exported object.
+**5.y — same-name resolver collapse prefers test files (same log entry):** a bare method-name query
+resolved onto the one node named after a `*.test.ts` file and missed every production caller. Fix: on
+same-name collision, list candidates and rank non-test definitions above `*.test.*`/`*.spec.*`.
+Concrete failing cases + ground truth: the private improvement log (dev_storyflow), entry 3.
+
 ### 6. Rust multi-file / macro validation + import completeness  ·  upstream-able  ·  medium
 **Problem:** the Rust trial was a single 534-line file. Real backend crates (`dynograph` 53k LOC,
 `gateway`) are multi-file, macro-heavy (axum handlers, serde/utoipa derives), cross-module. Unproven:
