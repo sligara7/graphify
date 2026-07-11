@@ -2187,6 +2187,18 @@ def _resolve_python_member_calls(
     for k in list(class_def_nids):
         class_def_nids[k] = sorted(set(class_def_nids[k]))
 
+    # For mixin/inheritance field typing: which class owns a method, and a class's subclasses
+    # (`subclass --inherits--> superclass`). A mixin's method calls `self.field` where the field is
+    # set by the concrete SUBCLASSES that compose the mixin.
+    method_owner: dict[str, str] = {}
+    subclasses: dict[str, list[str]] = {}
+    for e in all_edges:
+        rel = e.get("relation")
+        if rel == "method":
+            method_owner[e.get("target")] = e.get("source")
+        elif rel == "inherits":
+            subclasses.setdefault(e.get("target"), []).append(e.get("source"))
+
     # Per-file receiver type table (self.field/param/local -> Type) from the extractor,
     # for typing an instance receiver (`self._dag`, `client`) to its class.
     type_table_by_file: dict[str, dict[str, str]] = {}
@@ -2228,11 +2240,23 @@ def _resolve_python_member_calls(
             # -> type the receiver via the file's table, then resolve to that class's
             # method -> INFERRED. An untypable receiver is dropped (no guess).
             src_file = rc.get("source_file", "")
-            type_name = type_table_by_file.get(src_file, {}).get(receiver)
+
+            def _type_in_file(f: str) -> str | None:
+                tn = type_table_by_file.get(f, {}).get(receiver)
+                if not tn:
+                    fn2 = factory_calls_by_file.get(f, {}).get(receiver)
+                    tn = factory_returns.get(fn2) if fn2 else None
+                return tn
+
+            type_name = _type_in_file(src_file)
             if not type_name:
-                # `x = get_dag_client()` -> DAGClient via the factory's return annotation.
-                fname = factory_calls_by_file.get(src_file, {}).get(receiver)
-                type_name = factory_returns.get(fname) if fname else None
+                # mixin/inherited field: the caller's class is a mixin whose concrete SUBCLASSES set
+                # the field. Type it from the subclasses' tables when they unambiguously agree.
+                owner = method_owner.get(caller)
+                cand = {tn for sub in (subclasses.get(owner, ()) if owner else ())
+                        if (tn := _type_in_file((node_by_id.get(sub) or {}).get("source_file", "")))}
+                if len(cand) == 1:
+                    type_name = next(iter(cand))
             if not type_name:
                 continue
             class_nids = class_def_nids.get(_key(type_name), [])
