@@ -2127,18 +2127,25 @@ def _resolve_python_member_calls(
     all_nodes: list[dict],
     all_edges: list[dict],
 ) -> None:
-    """Resolve cross-file Python qualified class-method calls (``ClassName.method()``)
-    to the class-qualified method node (#1446).
+    """Resolve cross-file Python member calls to the receiver's class method.
 
     The shared cross-file call pass drops every ``is_member_call`` because a bare
     method name (``log``) collides across the corpus and inflates god-nodes
-    (#543/#1219). That guard is right for *instance* calls (``obj.method()``) but
-    misses *class-qualified* calls (``ClassName.method()``), where the receiver is
-    an explicitly-named class — an exact, unambiguous reference. This pass uses the
-    receiver captured by the extractor, and when it is a capitalized name resolving
-    to exactly one class node that owns the called method, emits an EXTRACTED
-    ``calls`` edge. Purely additive (only member calls the shared pass skipped),
-    with a single-definition god-node guard.
+    (#543/#1219). Two receiver shapes are recoverable and handled here:
+
+    * ``ClassName.method()`` — the receiver is an explicitly-named class: an exact,
+      unambiguous static reference -> EXTRACTED (#1446).
+    * ``self._dag.method()`` / ``client.method()`` — an INSTANCE receiver (a
+      ``self.<field>`` attribute, typed local, or typed parameter). The extractor
+      records the receiver plus a per-file ``name -> Type`` table
+      (``python_type_table``) built from annotations and constructor assignments;
+      this pass types the receiver, then resolves to that class's method -> INFERRED.
+      Mirrors ``_resolve_csharp_member_calls`` (#1609). Without this, instance-method
+      calls produced NO caller edge, so ``explain <method>`` missed every real caller.
+
+    Both branches emit ONLY when the (class or typed) receiver resolves to exactly
+    one class node that owns the called method (the single-definition god-node guard);
+    an untypable receiver is dropped, never guessed. Purely additive.
 
     Must run after id-disambiguation so node ids and caller_nids are final.
     """
@@ -2168,6 +2175,14 @@ def _resolve_python_member_calls(
     for k in list(class_def_nids):
         class_def_nids[k] = sorted(set(class_def_nids[k]))
 
+    # Per-file receiver type table (self.field/param/local -> Type) from the extractor,
+    # for typing an instance receiver (`self._dag`, `client`) to its class.
+    type_table_by_file: dict[str, dict[str, str]] = {}
+    for result in per_file:
+        tt = result.get("python_type_table")
+        if tt and tt.get("path"):
+            type_table_by_file[tt["path"]] = tt.get("table", {})
+
     all_raw_calls: list[dict] = []
     for result in per_file:
         all_raw_calls.extend(result.get("raw_calls", []))
@@ -2181,12 +2196,20 @@ def _resolve_python_member_calls(
         caller = rc.get("caller_nid")
         if not receiver or not callee or not caller:
             continue
-        # Only a capitalized receiver is treated as a class reference, so an
-        # instance/module (`self`, `obj`, `config`) never collides with a
-        # same-spelled class via the case-folding key.
-        if not receiver[:1].isupper():
-            continue
-        class_nids = class_def_nids.get(_key(receiver), [])
+        if receiver[:1].isupper():
+            # `ClassName.method()` — the receiver is an explicitly-named class: an
+            # exact, unambiguous static reference -> EXTRACTED.
+            class_nids = class_def_nids.get(_key(receiver), [])
+            confidence, score = "EXTRACTED", 1.0
+        else:
+            # Instance / `self.field` receiver (`self._dag.method()`, `client.method()`)
+            # -> type the receiver via the file's table, then resolve to that class's
+            # method -> INFERRED. An untypable receiver is dropped (no guess).
+            type_name = type_table_by_file.get(rc.get("source_file", ""), {}).get(receiver)
+            if not type_name:
+                continue
+            class_nids = class_def_nids.get(_key(type_name), [])
+            confidence, score = "INFERRED", 0.8
         if len(class_nids) != 1:  # absent or ambiguous -> bail (god-node guard)
             continue
         method_nid = method_index.get((class_nids[0], _key(callee)))
@@ -2195,16 +2218,13 @@ def _resolve_python_member_calls(
         if (caller, method_nid) in existing_pairs:
             continue
         existing_pairs.add((caller, method_nid))
-        # EXTRACTED: a qualified `ClassName.method()` is an explicit, unambiguous
-        # static reference (unlike a bare instance member call), and the class
-        # resolved to exactly one definition that owns the method.
         all_edges.append({
             "source": caller,
             "target": method_nid,
             "relation": "calls",
             "context": "call",
-            "confidence": "EXTRACTED",
-            "confidence_score": 1.0,
+            "confidence": confidence,
+            "confidence_score": score,
             "source_file": rc.get("source_file", ""),
             "source_location": rc.get("source_location"),
             "weight": 1.0,

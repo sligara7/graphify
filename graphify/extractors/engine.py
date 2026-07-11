@@ -1440,6 +1440,89 @@ def _csharp_member_type_table(root, source: bytes) -> dict[str, str]:
             stack.append(c)
     return table
 
+def _python_member_type_table(root, source: bytes) -> dict[str, str]:
+    """Collect ``name -> TypeName`` for Python receiver typing (instance-method calls):
+    ``self.field``/``cls.field`` attributes, typed parameters, and local variables.
+
+    File-scoped, first-binding-wins (like the C# table). The key for a ``self._dag``
+    attribute is the bare field name (``_dag``) — matching the receiver the extractor
+    captures for ``self._dag.method()``. Types come from an annotation
+    (``self._dag: DAGClient``, ``client: DAGClient``) or a constructor-call assignment
+    (``self._dag = DAGClient(...)``, ``client = DAGClient()``). Only a capitalized,
+    resolvable class name is recorded — precision over recall: an untypable receiver is
+    left for the resolver to drop rather than guess (generics/unions like
+    ``Optional[X]`` are skipped for now).
+    """
+    table: dict[str, str] = {}
+
+    def _cap(name: str | None) -> str | None:
+        return name if name and name[:1].isupper() else None
+
+    def _ann_name(type_node) -> str | None:
+        node = type_node
+        if node is None:
+            return None
+        # Python wraps an annotation in a `type` node; unwrap to the expression.
+        if node.type == "type" and node.named_child_count >= 1:
+            node = node.named_children[0]
+        if node.type == "identifier":
+            return _cap(_read_text(node, source))
+        if node.type == "attribute":  # module.DAGClient -> DAGClient
+            attr = node.child_by_field_name("attribute")
+            return _cap(_read_text(attr, source)) if attr is not None else None
+        return None
+
+    def _ctor_name(value_node) -> str | None:
+        # `X(...)` / `mod.X(...)` -> X (a constructor call on the RHS of an assignment)
+        if value_node is None or value_node.type != "call":
+            return None
+        fn = value_node.child_by_field_name("function")
+        if fn is None:
+            return None
+        if fn.type == "identifier":
+            return _cap(_read_text(fn, source))
+        if fn.type == "attribute":
+            a = fn.child_by_field_name("attribute")
+            return _cap(_read_text(a, source)) if a is not None else None
+        return None
+
+    def _lhs_key(left) -> str | None:
+        if left is None:
+            return None
+        if left.type == "identifier":
+            return _read_text(left, source)
+        if left.type == "attribute":  # self._dag / cls._dag -> `_dag`
+            obj = left.child_by_field_name("object")
+            attr = left.child_by_field_name("attribute")
+            if (obj is not None and attr is not None and obj.type == "identifier"
+                    and _read_text(obj, source) in ("self", "cls")):
+                return _read_text(attr, source)
+        return None
+
+    stack = [root]
+    while stack:
+        n = stack.pop()
+        t = n.type
+        if t == "assignment":
+            key = _lhs_key(n.child_by_field_name("left"))
+            if key and key not in table:
+                resolved = (_ann_name(n.child_by_field_name("type"))
+                            or _ctor_name(n.child_by_field_name("right")))
+                if resolved:
+                    table[key] = resolved
+        elif t in ("typed_parameter", "typed_default_parameter"):
+            resolved = _ann_name(n.child_by_field_name("type"))
+            if resolved:
+                nm = n.child_by_field_name("name") or next(
+                    (c for c in n.children if c.type == "identifier"), None)
+                if nm is not None:
+                    name = _read_text(nm, source)
+                    if name not in table:
+                        table[name] = resolved
+        for c in n.children:
+            stack.append(c)
+    return table
+
 def _ts_receiver_type_table(root, source: bytes, table: dict[str, str]) -> None:
     """Add TS/JS receiver bindings to ``table`` (name -> TypeName), for member-call
     resolution beyond the constructor-injected `this.field` case (#1630):
@@ -3949,6 +4032,18 @@ def _extract_generic(
                                     if inner_prop is not None:
                                         member_receiver = _read_text(inner_prop, source)
                                         is_this_field_call = True
+                                elif (config.ts_module == "tree_sitter_python"
+                                      and inner_obj is not None
+                                      and inner_obj.type == "identifier"
+                                      and _read_text(inner_obj, source) in ("self", "cls")):
+                                    # Python `self.field.method()` — the receiver is an
+                                    # instance attribute. Capture the field name (like the
+                                    # JS `this.field` case) so the cross-file resolver can
+                                    # type it via the file's python_type_table.
+                                    inner_prop = obj.child_by_field_name(config.call_accessor_field)
+                                    if inner_prop is not None:
+                                        member_receiver = _read_text(inner_prop, source)
+                                        is_this_field_call = True
                     else:
                         # Try reading the node directly (e.g. Java name field is the callee)
                         callee_name = _read_text(func_node, source)
@@ -4401,6 +4496,13 @@ def _extract_generic(
         cs_table = _csharp_member_type_table(root, source)
         if cs_table:
             result["csharp_type_table"] = {"path": str_path, "table": cs_table}
+    # Python: a file-wide receiver type table (self.field/param/local -> Type) for
+    # _resolve_python_member_calls, so instance-method calls (`self._dag.method()`,
+    # `client.method()`) bind to the receiver's class method across files.
+    if config.ts_module == "tree_sitter_python":
+        py_table = _python_member_type_table(root, source)
+        if py_table:
+            result["python_type_table"] = {"path": str_path, "table": py_table}
     return result
 
 def _ts_decorator_name(deco_node, source: bytes) -> str | None:
