@@ -1947,6 +1947,10 @@ def dispatch_command(cmd: str) -> None:
         cli_exclude_hubs: float | None = None
         cli_excludes: list[str] = []
         cli_timing: bool = False
+        # StoryFlow cross-service pass: synthesize service->service calls_remote edges
+        # from client HTTP call sites + target OpenAPI contracts (graphify.cross_service).
+        cross_service_manifest: str | None = None
+        cross_service_root: str | None = None
 
         def _parse_int(name: str, raw: str) -> int:
             try:
@@ -1996,6 +2000,14 @@ def dispatch_command(cmd: str) -> None:
                 dedup_llm = True; i += 1
             elif a == "--code-only":
                 code_only = True; i += 1
+            elif a == "--cross-service" and i + 1 < len(args):
+                cross_service_manifest = args[i + 1]; i += 2
+            elif a.startswith("--cross-service="):
+                cross_service_manifest = a.split("=", 1)[1]; i += 1
+            elif a == "--cross-service-root" and i + 1 < len(args):
+                cross_service_root = args[i + 1]; i += 2
+            elif a.startswith("--cross-service-root="):
+                cross_service_root = a.split("=", 1)[1]; i += 1
             elif a == "--google-workspace":
                 google_workspace = True; i += 1
             elif a == "--global":
@@ -2611,6 +2623,23 @@ def dispatch_command(cmd: str) -> None:
             f"{len(communities)} communities"
         )
         print(f"[graphify extract] wrote {analysis_path}")
+        if cross_service_manifest:
+            # StoryFlow: augment the just-written graph with service->service edges. A post-step
+            # over the JSON (the cross_service pass is graph-format, not networkx). Non-fatal.
+            try:
+                from graphify.cross_service import (
+                    _specs_from_manifest, add_cross_service_edges)
+                cs_root = cross_service_root or str(target)
+                cs_specs = _specs_from_manifest(cross_service_manifest, cs_root)
+                cs_graph = json.loads(Path(graph_json_path).read_text(encoding="utf-8"))
+                cs = add_cross_service_edges(cs_graph, cs_specs)
+                Path(graph_json_path).write_text(json.dumps(cs_graph), encoding="utf-8")
+                print(f"[graphify extract] cross-service: +{cs['edges_added']} calls_remote, "
+                      f"+{cs['endpoint_nodes_added']} endpoints, +{cs['handler_links']} handled_by "
+                      f"({cs['routes_matched']} matched / {cs['routes_unmatched']} unmatched)")
+            except Exception as exc:
+                print(f"[graphify extract] warning: cross-service pass failed: {exc}",
+                      file=sys.stderr)
         if incremental_mode:
             print(
                 f"[graphify extract] incremental summary: "
