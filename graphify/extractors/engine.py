@@ -1499,6 +1499,11 @@ def _python_member_type_table(root, source: bytes) -> dict[str, str]:
                 return _read_text(attr, source)
         return None
 
+    # `self._dag = dag_client` / `x = client` — a bare-identifier RHS aliases another
+    # name's type (the common DI pattern: a typed __init__ param stored on `self`).
+    # Collected here, resolved after the walk once all direct types are known.
+    aliases: list[tuple[str, str]] = []
+
     stack = [root]
     while stack:
         n = stack.pop()
@@ -1510,6 +1515,10 @@ def _python_member_type_table(root, source: bytes) -> dict[str, str]:
                             or _ctor_name(n.child_by_field_name("right")))
                 if resolved:
                     table[key] = resolved
+                else:
+                    right = n.child_by_field_name("right")
+                    if right is not None and right.type == "identifier":
+                        aliases.append((key, _read_text(right, source)))
         elif t in ("typed_parameter", "typed_default_parameter"):
             resolved = _ann_name(n.child_by_field_name("type"))
             if resolved:
@@ -1521,6 +1530,17 @@ def _python_member_type_table(root, source: bytes) -> dict[str, str]:
                         table[name] = resolved
         for c in n.children:
             stack.append(c)
+
+    # Resolve aliases against directly-typed names, to a fixpoint (handles a short
+    # chain `a = param; self.x = a`). First-binding-wins is preserved via `not in table`.
+    for _ in range(len(aliases) + 1):
+        changed = False
+        for key, rhs in aliases:
+            if key not in table and rhs in table:
+                table[key] = table[rhs]
+                changed = True
+        if not changed:
+            break
     return table
 
 def _ts_receiver_type_table(root, source: bytes, table: dict[str, str]) -> None:
