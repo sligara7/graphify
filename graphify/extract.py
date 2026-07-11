@@ -2152,6 +2152,18 @@ def _resolve_python_member_calls(
     def _key(label: str) -> str:
         return re.sub(r"[^a-zA-Z0-9]+", "", str(label)).lower()
 
+    def _service_of(path: str) -> str | None:
+        # Top-level component that scopes a class def, so a name that collides across
+        # services (`DAGClient` in gen_plus AND discord_bot) can be disambiguated to the
+        # caller's own service. e.g. services/generation_plus/... -> "generation_plus".
+        parts = str(path).split("/")
+        for anchor in ("services", "libs"):
+            if anchor in parts:
+                i = parts.index(anchor)
+                if i + 1 < len(parts):
+                    return f"{anchor}/{parts[i + 1]}"
+        return None
+
     node_by_id: dict[str, dict] = {n.get("id"): n for n in all_nodes}
 
     # A class owns methods: it is the source of one or more `method` edges. Index
@@ -2210,7 +2222,17 @@ def _resolve_python_member_calls(
                 continue
             class_nids = class_def_nids.get(_key(type_name), [])
             confidence, score = "INFERRED", 0.8
-        if len(class_nids) != 1:  # absent or ambiguous -> bail (god-node guard)
+        if len(class_nids) > 1:
+            # Name collides across services (e.g. `DAGClient` in gen_plus AND discord_bot).
+            # Prefer the definition in the CALLER's own service before bailing — a gen_plus
+            # caller means gen_plus's class, not another service's same-named one.
+            csvc = _service_of(rc.get("source_file", ""))
+            if csvc:
+                same = [c for c in class_nids
+                        if _service_of((node_by_id.get(c) or {}).get("source_file", "")) == csvc]
+                if len(same) == 1:
+                    class_nids = same
+        if len(class_nids) != 1:  # absent or still-ambiguous -> bail (god-node guard)
             continue
         method_nid = method_index.get((class_nids[0], _key(callee)))
         if not method_nid or method_nid == caller:

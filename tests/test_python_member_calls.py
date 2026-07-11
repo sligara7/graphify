@@ -138,6 +138,32 @@ def test_self_field_aliased_from_typed_param_resolves(tmp_path):
     assert (run, other_m) not in calls
 
 
+def test_collision_resolves_to_callers_own_service(tmp_path):
+    # DAGClient defined in TWO services; a caller in service A must bind to A's DAGClient,
+    # not bail on the cross-service name collision (multi-service index reality).
+    calls, r = _calls(tmp_path, {
+        "services/svc_a/client.py": (
+            "class DAGClient:\n    def integrate_fragment(self):\n        return 'a'\n"
+        ),
+        "services/svc_b/client.py": (
+            "class DAGClient:\n    def integrate_fragment(self):\n        return 'b'\n"
+        ),
+        "services/svc_a/pipeline.py": (
+            "from client import DAGClient\n"
+            "class Pipeline:\n"
+            "    def __init__(self, dag: DAGClient):\n"
+            "        self._dag = dag\n"
+            "    def run(self):\n"
+            "        return self._dag.integrate_fragment()\n"
+        ),
+    })
+    run = _find(r, ".run()", "pipeline")
+    a_m = _find(r, ".integrate_fragment()", "svc_a")
+    b_m = _find(r, ".integrate_fragment()", "svc_b")
+    assert (run, a_m) in calls, "must bind to the caller's own service's DAGClient"
+    assert (run, b_m) not in calls, "must NOT bind to another service's same-named class"
+
+
 def test_untypable_receiver_produces_no_edge(tmp_path):
     # `thing` has no type binding -> no guess, no edge (precision over recall).
     calls, r = _calls(tmp_path, {
