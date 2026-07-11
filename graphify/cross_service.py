@@ -68,29 +68,45 @@ def _url_template(node: ast.AST, base_prefixes: dict[str, str]) -> str | None:
     return None
 
 
-def _http_call(node: ast.Call, base_prefixes: dict[str, str]) -> tuple[str, str] | None:
-    """(verb, path_template) if `node` is a `self._client.<verb>(url, ...)` call, else None."""
-    f = node.func
-    if not (isinstance(f, ast.Attribute) and isinstance(f.value, ast.Attribute)
-            and isinstance(f.value.value, ast.Name) and f.value.value.id == "self"
-            and f.value.attr == "_client"):
-        return None
-    verb = f.attr.lower()
-    if verb == "request":  # self._client.request("POST", url, ...)
-        if len(node.args) >= 2 and isinstance(node.args[0], ast.Constant):
-            path = _url_template(node.args[1], base_prefixes)
-            if isinstance(node.args[0].value, str) and path:
-                return node.args[0].value.lower(), path
-        return None
-    if verb in HTTP_VERBS and node.args:
-        path = _url_template(node.args[0], base_prefixes)
+def _verb_path_from_args(args, base_prefixes) -> tuple[str, str] | None:
+    """`(verb_literal, url)(...)` -> (verb, path) — the `("POST", url, ...)` arg shape shared by
+    `self._client.request(...)` and `self._request(...)` helpers."""
+    if len(args) >= 2 and isinstance(args[0], ast.Constant) and isinstance(args[0].value, str):
+        path = _url_template(args[1], base_prefixes)
         if path:
-            return verb, path
+            return args[0].value.lower(), path
+    return None
+
+
+def _http_call(node: ast.Call, base_prefixes: dict[str, str],
+               request_helpers: set[str]) -> tuple[str, str] | None:
+    """(verb, path_template) for the HTTP call shapes StoryFlow clients use:
+      * `self._client.<verb>(url, ...)`         (httpx client, verb in the method name)
+      * `self._client.request("POST", url)`     (httpx generic)
+      * `self._request("POST", url, ...)`       (a request-helper on self — discord_bot)
+    else None."""
+    f = node.func
+    if not isinstance(f, ast.Attribute):
+        return None
+    # self.<helper>("POST", url, ...)
+    if isinstance(f.value, ast.Name) and f.value.id == "self" and f.attr in request_helpers:
+        return _verb_path_from_args(node.args, base_prefixes)
+    # self._client.<verb>(url, ...)  /  self._client.request("POST", url, ...)
+    if (isinstance(f.value, ast.Attribute) and isinstance(f.value.value, ast.Name)
+            and f.value.value.id == "self" and f.value.attr == "_client"):
+        verb = f.attr.lower()
+        if verb == "request":
+            return _verb_path_from_args(node.args, base_prefixes)
+        if verb in HTTP_VERBS and node.args:
+            path = _url_template(node.args[0], base_prefixes)
+            if path:
+                return verb, path
     return None
 
 
 def extract_client_routes(source_path: str, class_names: set[str],
-                          base_prefixes: dict[str, str] = DEFAULT_BASE_PREFIXES):
+                          base_prefixes: dict[str, str] = DEFAULT_BASE_PREFIXES,
+                          request_helpers: set[str] = frozenset({"_request"})):
     """Yield (class_name, method_name, verb, normalized_path, raw_path) for each HTTP call
     site in the named client classes."""
     tree = ast.parse(Path(source_path).read_text(encoding="utf-8"))
@@ -103,7 +119,7 @@ def extract_client_routes(source_path: str, class_names: set[str],
                 continue
             for node in ast.walk(m):
                 if isinstance(node, ast.Call):
-                    hit = _http_call(node, base_prefixes)
+                    hit = _http_call(node, base_prefixes, set(request_helpers))
                     if hit:
                         verb, path = hit
                         out.append((cls.name, m.name, verb, _norm_path(path), path))
@@ -136,7 +152,12 @@ def add_cross_service_edges(graph: dict, specs: list[dict]) -> dict:
     edges_added = matched = unmatched = 0
 
     for spec in specs:
-        routes = extract_client_routes(spec["client_source"], {spec["client_class"]})
+        if not Path(spec["contract"]).exists():
+            continue  # target service publishes no contract -> nothing to join against
+        routes = extract_client_routes(
+            spec["client_source"], {spec["client_class"]},
+            spec.get("base_prefixes", DEFAULT_BASE_PREFIXES),
+            spec.get("request_helpers", frozenset({"_request"})))
         contract = load_contract_routes(spec["contract"])
         to_svc, marker = spec["to_service"], spec["source_marker"]
         for _cls, method, verb, npath, raw in routes:
@@ -180,26 +201,56 @@ def add_cross_service_edges(graph: dict, specs: list[dict]) -> dict:
             "routes_matched": matched, "routes_unmatched": unmatched}
 
 
+def _specs_from_manifest(manifest_path: str, root: str) -> list[dict]:
+    """Resolve a manifest of client->service entries against a repo `root`. Each entry:
+    {client_class, client_rel, to_service, [from_service], [source_marker], [base_prefixes],
+     [request_helpers]}. The contract is `root/services/<to_service>/contract/openapi.json`."""
+    rootp = Path(root)
+    specs = []
+    for s in json.loads(Path(manifest_path).read_text(encoding="utf-8")):
+        specs.append({
+            "client_source": str(rootp / s["client_rel"]),
+            "client_class": s["client_class"],
+            "source_marker": s.get("source_marker", s["client_rel"]),
+            "contract": str(rootp / "services" / s["to_service"] / "contract" / "openapi.json"),
+            "from_service": s.get("from_service"),
+            "to_service": s["to_service"],
+            "base_prefixes": s.get("base_prefixes", DEFAULT_BASE_PREFIXES),
+            "request_helpers": set(s.get("request_helpers", ["_request"])),
+        })
+    return specs
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Synthesize cross-service calls_remote edges.")
     ap.add_argument("--graph", required=True, help="path to graph.json (augmented in place unless --out)")
     ap.add_argument("--out", help="write augmented graph here instead of in place")
-    ap.add_argument("--client-source", required=True)
+    ap.add_argument("--manifest", help="JSON manifest of client->service specs (multi-client)")
+    ap.add_argument("--root", help="repo root to resolve --manifest client_rel + contracts against")
+    ap.add_argument("--client-source", help="single-client mode: the client source file")
     ap.add_argument("--client-class", default="DAGClient")
-    ap.add_argument("--source-marker", help="substring of the client node source_file to scope to "
-                    "(default: derived from --client-source)")
+    ap.add_argument("--source-marker", help="substring of the client node source_file to scope to")
     ap.add_argument("--from-service", default=None)
-    ap.add_argument("--contract", required=True)
-    ap.add_argument("--to-service", required=True)
+    ap.add_argument("--contract", help="single-client mode: target service OpenAPI contract")
+    ap.add_argument("--to-service", help="single-client mode: target service name")
     args = ap.parse_args(argv)
 
-    marker = args.source_marker or "/".join(Path(args.client_source).parts[-3:])
+    if args.manifest:
+        if not args.root:
+            ap.error("--manifest requires --root")
+        specs = _specs_from_manifest(args.manifest, args.root)
+    else:
+        if not (args.client_source and args.contract and args.to_service):
+            ap.error("single-client mode needs --client-source, --contract, --to-service")
+        specs = [{
+            "client_source": args.client_source, "client_class": args.client_class,
+            "source_marker": args.source_marker or "/".join(Path(args.client_source).parts[-3:]),
+            "contract": args.contract, "from_service": args.from_service,
+            "to_service": args.to_service,
+        }]
+
     graph = json.loads(Path(args.graph).read_text(encoding="utf-8"))
-    summary = add_cross_service_edges(graph, [{
-        "client_source": args.client_source, "client_class": args.client_class,
-        "source_marker": marker, "contract": args.contract,
-        "from_service": args.from_service, "to_service": args.to_service,
-    }])
+    summary = add_cross_service_edges(graph, specs)
     out = Path(args.out or args.graph)
     out.write_text(json.dumps(graph), encoding="utf-8")
     print(f"cross-service: +{summary['edges_added']} calls_remote edges, "

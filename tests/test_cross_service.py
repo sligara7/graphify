@@ -74,6 +74,31 @@ def test_no_edge_when_path_absent_from_contract(tmp_path):
     assert not [n for n in graph["nodes"] if n.get("file_type") == "remote_endpoint"]
 
 
+def test_request_helper_call_shape(tmp_path):
+    # discord_bot style: `self._request("GET", f"/api/v2/campaigns/{cid}")`
+    src = tmp_path / "client.py"
+    src.write_text(
+        "class SvcClient:\n"
+        "    async def get_campaign(self, cid):\n"
+        "        return await self._request('GET', f'/api/v2/campaigns/{cid}')\n"
+    )
+    got = {(m, v, np) for _c, m, v, np, _r in
+           extract_client_routes(str(src), {"SvcClient"}, request_helpers={"_request"})}
+    assert ("get_campaign", "get", "/api/v2/campaigns/{}") in got
+
+
+def test_base_url_prefix_in_path(tmp_path):
+    # media_service style: `self._client.get(f"{self._base_url}/api/v2/media/panels/{pid}")`
+    src = tmp_path / "client.py"
+    src.write_text(
+        "class DynoGraphClient:\n"
+        "    async def panel(self, pid):\n"
+        "        return await self._client.get(f'{self._base_url}/api/v2/media/panels/{pid}')\n"
+    )
+    got = {(m, v, np) for _c, m, v, np, _r in extract_client_routes(str(src), {"DynoGraphClient"})}
+    assert ("panel", "get", "/api/v2/media/panels/{}") in got
+
+
 def test_verb_disambiguates(tmp_path):
     src = tmp_path / "client.py"
     src.write_text(
