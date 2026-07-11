@@ -1543,6 +1543,70 @@ def _python_member_type_table(root, source: bytes) -> dict[str, str]:
             break
     return table
 
+def _python_factory_maps(root, source: bytes) -> tuple[dict[str, str], dict[str, str]]:
+    """(factory_returns, factory_calls) for typing factory-assigned receivers.
+
+    * factory_returns: ``func_name -> ReturnType`` from module-level ``def f(...) -> Type`` (the DI
+      singleton pattern, ``def get_dag_client() -> DAGClient``). Only a bare capitalized return type.
+    * factory_calls: ``receiver_key -> func_name`` from ``x = f()`` / ``self.x = f()`` where ``f`` is a
+      bare lowercase identifier call (a factory) — not a ``Type()`` constructor (the type table already
+      handles those). Cross-file: the resolver joins receiver -> func_name -> factory_returns."""
+    returns: dict[str, str] = {}
+    calls: dict[str, str] = {}
+
+    def _cap(nm: str | None) -> str | None:
+        return nm if nm and nm[:1].isupper() else None
+
+    def _ann(tn) -> str | None:
+        if tn is None:
+            return None
+        node = tn
+        if node.type == "type" and node.named_child_count >= 1:
+            node = node.named_children[0]
+        if node.type == "identifier":
+            return _cap(_read_text(node, source))
+        if node.type == "attribute":
+            a = node.child_by_field_name("attribute")
+            return _cap(_read_text(a, source)) if a is not None else None
+        return None
+
+    def _lhs(left) -> str | None:
+        if left is None:
+            return None
+        if left.type == "identifier":
+            return _read_text(left, source)
+        if left.type == "attribute":
+            obj = left.child_by_field_name("object")
+            attr = left.child_by_field_name("attribute")
+            if (obj is not None and attr is not None and obj.type == "identifier"
+                    and _read_text(obj, source) in ("self", "cls")):
+                return _read_text(attr, source)
+        return None
+
+    stack = [root]
+    while stack:
+        n = stack.pop()
+        t = n.type
+        if t == "function_definition":
+            nm = n.child_by_field_name("name")
+            ty = _ann(n.child_by_field_name("return_type"))
+            if nm is not None and ty:
+                fn = _read_text(nm, source)
+                if fn not in returns:
+                    returns[fn] = ty
+        elif t == "assignment":
+            key = _lhs(n.child_by_field_name("left"))
+            right = n.child_by_field_name("right")
+            if key and key not in calls and right is not None and right.type == "call":
+                f = right.child_by_field_name("function")
+                if f is not None and f.type == "identifier":
+                    fname = _read_text(f, source)
+                    if fname and fname[:1].islower():  # factory, not a Type() constructor
+                        calls[key] = fname
+        for c in n.children:
+            stack.append(c)
+    return returns, calls
+
 def _ts_receiver_type_table(root, source: bytes, table: dict[str, str]) -> None:
     """Add TS/JS receiver bindings to ``table`` (name -> TypeName), for member-call
     resolution beyond the constructor-injected `this.field` case (#1630):
@@ -4523,6 +4587,11 @@ def _extract_generic(
         py_table = _python_member_type_table(root, source)
         if py_table:
             result["python_type_table"] = {"path": str_path, "table": py_table}
+        fr, fc = _python_factory_maps(root, source)
+        if fr:
+            result["python_factory_returns"] = fr
+        if fc:
+            result["python_factory_calls"] = {"path": str_path, "calls": fc}
     return result
 
 def _ts_decorator_name(deco_node, source: bytes) -> str | None:

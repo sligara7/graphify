@@ -164,6 +164,50 @@ def test_collision_resolves_to_callers_own_service(tmp_path):
     assert (run, b_m) not in calls, "must NOT bind to another service's same-named class"
 
 
+_FACTORY = (
+    "from svc import DAGClient\n"
+    "def get_dag_client() -> DAGClient:\n"
+    "    return DAGClient()\n"
+)
+
+
+def test_factory_returned_local_resolves(tmp_path):
+    # The DI singleton pattern: `dag = get_dag_client()` where `def get_dag_client() -> DAGClient`.
+    calls, r = _calls(tmp_path, {
+        "svc.py": _SVC,
+        "factory.py": _FACTORY,
+        "handler.py": (
+            "from factory import get_dag_client\n"
+            "def handle():\n"
+            "    dag = get_dag_client()\n"
+            "    return dag.integrate_fragment()\n"
+        ),
+    })
+    run = _find(r, "handle()", "handler")
+    dag_m = _find(r, ".integrate_fragment()", "dagclient")
+    other_m = _find(r, ".integrate_fragment()", "other")
+    assert (run, dag_m) in calls, "x = factory() types x from the factory's return annotation"
+    assert (run, other_m) not in calls
+
+
+def test_factory_assigned_to_self_field_resolves(tmp_path):
+    calls, r = _calls(tmp_path, {
+        "svc.py": _SVC,
+        "factory.py": _FACTORY,
+        "pipeline.py": (
+            "from factory import get_dag_client\n"
+            "class Pipeline:\n"
+            "    def __init__(self):\n"
+            "        self._dag = get_dag_client()\n"
+            "    def run(self):\n"
+            "        return self._dag.integrate_fragment()\n"
+        ),
+    })
+    run = _find(r, ".run()", "pipeline")
+    dag_m = _find(r, ".integrate_fragment()", "dagclient")
+    assert (run, dag_m) in calls, "self._dag = factory() types the field from the factory return"
+
+
 def test_untypable_receiver_produces_no_edge(tmp_path):
     # `thing` has no type binding -> no guess, no edge (precision over recall).
     calls, r = _calls(tmp_path, {
