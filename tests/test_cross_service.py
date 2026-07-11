@@ -3,11 +3,17 @@ from __future__ import annotations
 
 import json
 
+import re
+
 from graphify.cross_service import (
     add_cross_service_edges,
     extract_client_routes,
     load_contract_routes,
 )
+
+
+def _fastapi_opid(fn: str, path: str, verb: str) -> str:
+    return re.sub(r"\W", "_", fn + path) + "_" + verb
 
 
 def test_extract_client_routes_reconstructs_fstring(tmp_path):
@@ -97,6 +103,34 @@ def test_base_url_prefix_in_path(tmp_path):
     )
     got = {(m, v, np) for _c, m, v, np, _r in extract_client_routes(str(src), {"DynoGraphClient"})}
     assert ("panel", "get", "/api/v2/media/panels/{}") in got
+
+
+def test_endpoint_links_to_python_handler(tmp_path):
+    # client -> remote_endpoint -> handler(function node), when the handler is in the graph.
+    src = tmp_path / "client.py"
+    src.write_text(
+        "class FooClient:\n"
+        "    async def do(self, tid):\n"
+        "        return await self._client.post(f'{self._root_url}/things/{tid}')\n"
+    )
+    opid = _fastapi_opid("create_thing", "/api/v2/things/{thing_id}", "post")
+    contract = tmp_path / "openapi.json"
+    contract.write_text(json.dumps({"paths": {
+        "/api/v2/things/{thing_id}": {"post": {"operationId": opid}}}}))
+    graph = {"nodes": [
+        {"id": "svc_a::do", "label": ".do()", "source_file": "services/svc_a/client.py"},
+        {"id": "backend::create_thing", "label": "create_thing()",
+         "source_file": "services/backend/handlers.py"},
+    ], "links": []}
+    summary = add_cross_service_edges(graph, [{
+        "client_source": str(src), "client_class": "FooClient",
+        "source_marker": "svc_a/client.py", "contract": str(contract),
+        "from_service": "svc_a", "to_service": "backend"}])
+    assert summary["edges_added"] == 1 and summary["handler_links"] == 1
+    ep = next(n for n in graph["nodes"] if n.get("file_type") == "remote_endpoint")
+    rels = {(e["source"], e["target"], e["relation"]) for e in graph["links"]}
+    assert ("svc_a::do", ep["id"], "calls_remote") in rels
+    assert (ep["id"], "backend::create_thing", "handled_by") in rels
 
 
 def test_verb_disambiguates(tmp_path):

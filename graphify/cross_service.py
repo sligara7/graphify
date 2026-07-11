@@ -43,6 +43,56 @@ def _norm_path(p: str) -> str:
     return p.rstrip("/") or "/"
 
 
+def _handler_name_from_operation(operation_id: str | None, path: str, verb: str) -> str | None:
+    """Recover the handler function name from a FastAPI-default operationId.
+
+    FastAPI builds `operationId = re.sub(r"\\W", "_", f"{func_name}{path}") + "_" + method`. Since
+    `func_name` + `path` are concatenated and the path's leading `/` becomes `_`, the suffix after the
+    function name is `re.sub(\\W,_,path) + "_" + verb`. Strip it to get `func_name`. Returns None if the
+    operationId isn't the default shape (no guess)."""
+    if not operation_id:
+        return None
+    suffix = re.sub(r"\W", "_", path) + "_" + verb.lower()
+    return operation_id[: -len(suffix)] if operation_id.endswith(suffix) else None
+
+
+def link_endpoints_to_handlers(graph: dict) -> int:
+    """Link each `remote_endpoint` node to its real handler FUNCTION node, when that handler is in the
+    graph (Python server targets — gen_plus/session_live/auth). Completes the chain client ->
+    remote_endpoint -> handler. dynograph endpoints (Rust, not indexed) stay leaves. Returns count."""
+    nodes = graph["nodes"]
+    links = graph.setdefault("links", graph.get("edges", []))
+    existing = {(e.get("source"), e.get("target"), e.get("relation")) for e in links}
+    added = 0
+    for ep in [n for n in nodes if n.get("file_type") == "remote_endpoint"]:
+        svc, opid = ep.get("service"), ep.get("operationId")
+        verb, path = ep.get("verb"), ep.get("path")
+        if not (verb and path):  # older endpoint node without fields -> parse the label
+            parts = (ep.get("label") or "").split()
+            if len(parts) >= 3:
+                verb, path = parts[1].lower(), parts[2]
+        if not (svc and opid and verb and path):
+            continue
+        fn = _handler_name_from_operation(opid, path, verb)
+        if not fn:
+            continue
+        cands = [n for n in nodes if n.get("label") == f"{fn}()"
+                 and f"services/{svc}/" in (n.get("source_file") or "")]
+        if len(cands) != 1:  # absent (Rust/not indexed) or ambiguous -> skip
+            continue
+        h = cands[0]["id"]
+        if (ep["id"], h, "handled_by") in existing:
+            continue
+        existing.add((ep["id"], h, "handled_by"))
+        links.append({
+            "source": ep["id"], "target": h, "relation": "handled_by",
+            "context": "remote_handler", "confidence": "INFERRED", "confidence_score": 0.9,
+            "provenance": "cross_service", "service": svc, "weight": 1.0,
+        })
+        added += 1
+    return added
+
+
 def _base_attr(expr: ast.AST) -> str | None:
     # `self._root_url` -> "_root_url"
     if (isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name)
@@ -183,6 +233,8 @@ def add_cross_service_edges(graph: dict, specs: list[dict]) -> dict:
                     "source_file": f"{to_svc}:contract",
                     "service": to_svc,
                     "operationId": op.get("operationId"),
+                    "verb": verb,
+                    "path": op["path"],
                     "_origin": "cross_service",
                 }
             if (src, ep_id, "calls_remote") in existing:
@@ -197,8 +249,10 @@ def add_cross_service_edges(graph: dict, specs: list[dict]) -> dict:
             edges_added += 1
 
     nodes.extend(new_nodes.values())
+    handler_links = link_endpoints_to_handlers(graph)
     return {"edges_added": edges_added, "endpoint_nodes_added": len(new_nodes),
-            "routes_matched": matched, "routes_unmatched": unmatched}
+            "routes_matched": matched, "routes_unmatched": unmatched,
+            "handler_links": handler_links}
 
 
 def _specs_from_manifest(manifest_path: str, root: str) -> list[dict]:
@@ -254,7 +308,8 @@ def main(argv=None) -> int:
     out = Path(args.out or args.graph)
     out.write_text(json.dumps(graph), encoding="utf-8")
     print(f"cross-service: +{summary['edges_added']} calls_remote edges, "
-          f"+{summary['endpoint_nodes_added']} endpoint nodes "
+          f"+{summary['endpoint_nodes_added']} endpoint nodes, "
+          f"+{summary['handler_links']} handled_by (endpoint->handler) links "
           f"({summary['routes_matched']} matched / {summary['routes_unmatched']} unmatched routes) -> {out}")
     return 0
 
