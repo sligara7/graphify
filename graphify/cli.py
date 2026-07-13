@@ -1936,6 +1936,7 @@ def dispatch_command(cmd: str) -> None:
         google_workspace = False
         global_merge = False
         code_only = False
+        profile_collection = False
         global_repo_tag: str | None = None
         # Performance/tuning knobs (issue #792). None means "use library default".
         cli_max_workers: int | None = None
@@ -2008,6 +2009,8 @@ def dispatch_command(cmd: str) -> None:
                 cross_service_root = args[i + 1]; i += 2
             elif a.startswith("--cross-service-root="):
                 cross_service_root = a.split("=", 1)[1]; i += 1
+            elif a == "--profile-collection":
+                profile_collection = True; i += 1
             elif a == "--google-workspace":
                 google_workspace = True; i += 1
             elif a == "--global":
@@ -2076,6 +2079,11 @@ def dispatch_command(cmd: str) -> None:
             os.environ["GRAPHIFY_API_TIMEOUT"] = str(cli_api_timeout)
         if cli_max_workers is not None:
             os.environ["GRAPHIFY_MAX_WORKERS"] = str(cli_max_workers)
+        # Opt-in shared-namespace resolution for Bluesky/IPython profile
+        # collections (numbered startup scripts sharing one global namespace).
+        # Threaded to extract() via env var, mirroring the knobs above.
+        if profile_collection:
+            os.environ["GRAPHIFY_PROFILE_COLLECTION"] = "1"
 
         # Resolve output dir. The user-facing contract is "<out>/graphify-out/"
         # so a fresh checkout writes graphify-out/ at the project root, matching

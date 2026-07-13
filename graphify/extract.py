@@ -4991,6 +4991,32 @@ def extract(
     # a new language plugs in without editing this body (#1356 Swift, #1446 Python).
     run_language_resolvers(paths, per_file, all_nodes, all_edges)
 
+    # Opt-in shared-namespace resolution for Bluesky/IPython profile collections
+    # (numbered startup scripts that execute into one shared global namespace).
+    # Additive, behind GRAPHIFY_PROFILE_COLLECTION / --profile-collection, and a
+    # no-op unless a directory looks like a startup group — so ordinary packages
+    # are never touched. Mirrors the cross-service pass: new edges (and the
+    # instance nodes the base extractor omits) between otherwise-islanded files.
+    try:
+        from graphify.shared_namespace import is_enabled as _sn_enabled
+        from graphify.shared_namespace import resolve_shared_namespace
+
+        if _sn_enabled():
+            added = resolve_shared_namespace(paths, all_nodes, all_edges)
+            if added:
+                print(
+                    f"[graphify extract] profile-collection: linked {added} "
+                    f"cross-file shared-namespace edge(s)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+    except Exception as exc:
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "Shared-namespace resolution failed, skipping: %s", exc
+        )
+
     # Relativize source_file fields so paths are portable across machines (#555)
     for item in all_nodes + all_edges:
         sf = item.get("source_file")
