@@ -56,10 +56,15 @@ def _handler_name_from_operation(operation_id: str | None, path: str, verb: str)
     return operation_id[: -len(suffix)] if operation_id.endswith(suffix) else None
 
 
-def link_endpoints_to_handlers(graph: dict) -> int:
+def link_endpoints_to_handlers(graph: dict, service_markers: dict[str, str] | None = None) -> int:
     """Link each `remote_endpoint` node to its real handler FUNCTION node, when that handler is in the
     graph (Python server targets — gen_plus/session_live/auth). Completes the chain client ->
-    remote_endpoint -> handler. dynograph endpoints (Rust, not indexed) stay leaves. Returns count."""
+    remote_endpoint -> handler. dynograph endpoints (Rust, not indexed) stay leaves. Returns count.
+
+    `service_markers` maps a service name to the source-file substring identifying that service's
+    handler files (default `services/<svc>/`), so repos that don't use the `services/` layout can
+    still resolve handlers."""
+    service_markers = service_markers or {}
     nodes = graph["nodes"]
     links = graph.setdefault("links", graph.get("edges", []))
     existing = {(e.get("source"), e.get("target"), e.get("relation")) for e in links}
@@ -76,8 +81,9 @@ def link_endpoints_to_handlers(graph: dict) -> int:
         fn = _handler_name_from_operation(opid, path, verb)
         if not fn:
             continue
+        marker = service_markers.get(svc, f"services/{svc}/")
         cands = [n for n in nodes if n.get("label") == f"{fn}()"
-                 and f"services/{svc}/" in (n.get("source_file") or "")]
+                 and marker in (n.get("source_file") or "")]
         if len(cands) != 1:  # absent (Rust/not indexed) or ambiguous -> skip
             continue
         h = cands[0]["id"]
@@ -128,12 +134,28 @@ def _verb_path_from_args(args, base_prefixes) -> tuple[str, str] | None:
     return None
 
 
+def _verb_or_request(attr: str, args, base_prefixes: dict[str, str]) -> tuple[str, str] | None:
+    """(verb, path) for a call on an httpx client handle: `.<verb>(url)` or
+    `.request("POST", url)`."""
+    verb = attr.lower()
+    if verb == "request":
+        return _verb_path_from_args(args, base_prefixes)
+    if verb in HTTP_VERBS and args:
+        path = _url_template(args[0], base_prefixes)
+        if path:
+            return verb, path
+    return None
+
+
 def _http_call(node: ast.Call, base_prefixes: dict[str, str],
-               request_helpers: set[str]) -> tuple[str, str] | None:
+               request_helpers: set[str],
+               local_client_vars: frozenset[str] = frozenset()) -> tuple[str, str] | None:
     """(verb, path_template) for the HTTP call shapes StoryFlow clients use:
       * `self._client.<verb>(url, ...)`         (httpx client, verb in the method name)
       * `self._client.request("POST", url)`     (httpx generic)
       * `self._request("POST", url, ...)`       (a request-helper on self — discord_bot)
+      * `client.<verb>(url, ...)`               (httpx handle bound to a local var from a
+                                                 factory, e.g. `client = await self._get_client()`)
     else None."""
     f = node.func
     if not isinstance(f, ast.Attribute):
@@ -144,21 +166,44 @@ def _http_call(node: ast.Call, base_prefixes: dict[str, str],
     # self._client.<verb>(url, ...)  /  self._client.request("POST", url, ...)
     if (isinstance(f.value, ast.Attribute) and isinstance(f.value.value, ast.Name)
             and f.value.value.id == "self" and f.value.attr == "_client"):
-        verb = f.attr.lower()
-        if verb == "request":
-            return _verb_path_from_args(node.args, base_prefixes)
-        if verb in HTTP_VERBS and node.args:
-            path = _url_template(node.args[0], base_prefixes)
-            if path:
-                return verb, path
+        return _verb_or_request(f.attr, node.args, base_prefixes)
+    # <local_client_var>.<verb>(url, ...) — receiver bound to a client-factory return.
+    if isinstance(f.value, ast.Name) and f.value.id in local_client_vars:
+        return _verb_or_request(f.attr, node.args, base_prefixes)
     return None
+
+
+def _factory_bound_locals(method: ast.AST, client_factories: frozenset[str]) -> frozenset[str]:
+    """Local variable names in `method` bound to a `self.<factory>()` call — e.g.
+    `client = await self._get_client()`. Those names are httpx client handles, so calls on
+    them (`client.get(url)`) are HTTP calls too."""
+    names: set[str] = set()
+
+    def _is_factory_call(value: ast.AST) -> bool:
+        call = value.value if isinstance(value, ast.Await) else value
+        return (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                and isinstance(call.func.value, ast.Name) and call.func.value.id == "self"
+                and call.func.attr in client_factories)
+
+    for node in ast.walk(method):
+        if isinstance(node, ast.Assign) and _is_factory_call(node.value):
+            names.update(t.id for t in node.targets if isinstance(t, ast.Name))
+        elif (isinstance(node, ast.AnnAssign) and node.value is not None
+              and _is_factory_call(node.value) and isinstance(node.target, ast.Name)):
+            names.add(node.target.id)
+    return frozenset(names)
 
 
 def extract_client_routes(source_path: str, class_names: set[str],
                           base_prefixes: dict[str, str] = DEFAULT_BASE_PREFIXES,
-                          request_helpers: set[str] = frozenset({"_request"})):
+                          request_helpers: set[str] = frozenset({"_request"}),
+                          client_factories: frozenset[str] = frozenset({"_get_client"})):
     """Yield (class_name, method_name, verb, normalized_path, raw_path) for each HTTP call
-    site in the named client classes."""
+    site in the named client classes.
+
+    `client_factories` names self-methods that return the httpx client, so calls through a
+    local handle (`client = await self._get_client(); await client.get(url)`) are resolved
+    like `self._client.<verb>` calls."""
     tree = ast.parse(Path(source_path).read_text(encoding="utf-8"))
     out = []
     for cls in ast.walk(tree):
@@ -167,9 +212,10 @@ def extract_client_routes(source_path: str, class_names: set[str],
         for m in ast.walk(cls):
             if not isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
+            local_client_vars = _factory_bound_locals(m, frozenset(client_factories))
             for node in ast.walk(m):
                 if isinstance(node, ast.Call):
-                    hit = _http_call(node, base_prefixes, set(request_helpers))
+                    hit = _http_call(node, base_prefixes, set(request_helpers), local_client_vars)
                     if hit:
                         verb, path = hit
                         out.append((cls.name, m.name, verb, _norm_path(path), path))
@@ -193,7 +239,8 @@ def load_contract_routes(contract_path: str) -> dict[tuple[str, str], dict]:
 def add_cross_service_edges(graph: dict, specs: list[dict]) -> dict:
     """Mutate `graph` (nodes + links) with synthesized remote endpoint nodes and
     `calls_remote` edges. `specs` = list of dicts with keys: client_source, client_class,
-    source_marker, contract, from_service, to_service. Returns a summary dict."""
+    source_marker, contract, from_service, to_service, [base_prefixes], [request_helpers],
+    [client_factories], [to_service_marker]. Returns a summary dict."""
     nodes = graph["nodes"]
     links = graph.setdefault("links", graph.get("edges", []))
     node_ids = {n.get("id") for n in nodes}
@@ -207,7 +254,8 @@ def add_cross_service_edges(graph: dict, specs: list[dict]) -> dict:
         routes = extract_client_routes(
             spec["client_source"], {spec["client_class"]},
             spec.get("base_prefixes", DEFAULT_BASE_PREFIXES),
-            spec.get("request_helpers", frozenset({"_request"})))
+            spec.get("request_helpers", frozenset({"_request"})),
+            spec.get("client_factories", frozenset({"_get_client"})))
         contract = load_contract_routes(spec["contract"])
         to_svc, marker = spec["to_service"], spec["source_marker"]
         for _cls, method, verb, npath, raw in routes:
@@ -249,7 +297,9 @@ def add_cross_service_edges(graph: dict, specs: list[dict]) -> dict:
             edges_added += 1
 
     nodes.extend(new_nodes.values())
-    handler_links = link_endpoints_to_handlers(graph)
+    service_markers = {s["to_service"]: s["to_service_marker"]
+                       for s in specs if s.get("to_service_marker")}
+    handler_links = link_endpoints_to_handlers(graph, service_markers)
     return {"edges_added": edges_added, "endpoint_nodes_added": len(new_nodes),
             "routes_matched": matched, "routes_unmatched": unmatched,
             "handler_links": handler_links}
@@ -258,19 +308,26 @@ def add_cross_service_edges(graph: dict, specs: list[dict]) -> dict:
 def _specs_from_manifest(manifest_path: str, root: str) -> list[dict]:
     """Resolve a manifest of client->service entries against a repo `root`. Each entry:
     {client_class, client_rel, to_service, [from_service], [source_marker], [base_prefixes],
-     [request_helpers]}. The contract is `root/services/<to_service>/contract/openapi.json`."""
+     [request_helpers], [client_factories], [contract_rel], [to_service_marker]}. The contract
+    defaults to `root/services/<to_service>/contract/openapi.json`; set `contract_rel` to point
+    at a different layout (e.g. `shared-schema/<svc>.openapi.json`). `to_service_marker` sets the
+    source-file substring used to find the target service's handler files."""
     rootp = Path(root)
     specs = []
     for s in json.loads(Path(manifest_path).read_text(encoding="utf-8")):
+        contract = (str(rootp / s["contract_rel"]) if s.get("contract_rel")
+                    else str(rootp / "services" / s["to_service"] / "contract" / "openapi.json"))
         specs.append({
             "client_source": str(rootp / s["client_rel"]),
             "client_class": s["client_class"],
             "source_marker": s.get("source_marker", s["client_rel"]),
-            "contract": str(rootp / "services" / s["to_service"] / "contract" / "openapi.json"),
+            "contract": contract,
             "from_service": s.get("from_service"),
             "to_service": s["to_service"],
             "base_prefixes": s.get("base_prefixes", DEFAULT_BASE_PREFIXES),
             "request_helpers": set(s.get("request_helpers", ["_request"])),
+            "client_factories": frozenset(s.get("client_factories", ["_get_client"])),
+            "to_service_marker": s.get("to_service_marker"),
         })
     return specs
 
